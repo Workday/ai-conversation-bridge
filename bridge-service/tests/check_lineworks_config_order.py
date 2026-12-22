@@ -10,12 +10,11 @@ import hashlib
 import hmac
 import json
 
-from flask import Flask
-
 from app.api.routes import bp
 from app.channels.lineworks.adapter import LineWorksAdapter
 from app.config import Config
 from app.core.idempotency import IdempotencyStore
+from flask import Flask
 
 SECRET = "bot-secret"
 
