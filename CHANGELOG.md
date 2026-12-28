@@ -9,6 +9,10 @@ promise API or deploy-surface stability.
 
 ## [Unreleased]
 
+### Fixed
+
+- When the orchestrator has replied but the outbound send fails, the platform's retry now sends the reply that was already prepared instead of running the orchestrator, and any tool call in that turn, a second time ([#103](https://github.com/Workday/ai-conversation-bridge/issues/103)). Like the delivery keys, prepared replies are held in memory per process.
+
 ## [0.2.0] — 2026-08-28
 
 > **Flowise sunset:** [Flowise](https://flowiseai.com/sunset) EOL **31 August 2026**. This release defaults to bundled LangGraph. `ORCHESTRATOR=flowise` remains as a deprecated opt-in for one release.
