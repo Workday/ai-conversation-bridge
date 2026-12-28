@@ -18,7 +18,7 @@ class IdempotencyStore:
         self._max = max_entries
         self._lock = threading.Lock()
         self._entries: OrderedDict[str, float] = OrderedDict()
-        self._replies: OrderedDict[str, tuple[float, str]] = OrderedDict()
+        self._replies: OrderedDict[tuple[str, str], tuple[float, str]] = OrderedDict()
 
     def claim(self, key: str) -> bool:
         """Return True if this key is new (caller should process), False if duplicate."""
@@ -39,27 +39,31 @@ class IdempotencyStore:
         with self._lock:
             self._entries.pop(key, None)
 
-    def save_reply(self, key: str, text: str) -> None:
-        """Keep a prepared reply so a retry can send it without a second orchestrator run."""
-        now = time.monotonic()
+    def save_reply(self, key: str, target: str, text: str) -> None:
+        """Keep a prepared reply so a retry can send it without a second orchestrator run.
+
+        The reply is kept for one destination: the same key with another target never finds it.
+        """
         with self._lock:
+            # Read inside the lock, so replies are stored in expiry order and _purge() can stop early.
+            now = time.monotonic()
             self._purge(now)
-            self._replies[key] = (now + self._ttl, text)
-            self._replies.move_to_end(key)
+            self._replies[key, target] = (now + self._ttl, text)
+            self._replies.move_to_end((key, target))
             while len(self._replies) > self._max:
                 self._replies.popitem(last=False)
 
-    def saved_reply(self, key: str) -> str | None:
-        """Return the reply prepared by an earlier attempt, or None. release() does not drop it."""
+    def saved_reply(self, key: str, target: str) -> str | None:
+        """Return the reply an earlier attempt prepared for this target, or None. release() keeps it."""
         with self._lock:
             self._purge(time.monotonic())
-            saved = self._replies.get(key)
+            saved = self._replies.get((key, target))
             return saved[1] if saved else None
 
-    def drop_reply(self, key: str) -> None:
+    def drop_reply(self, key: str, target: str) -> None:
         """Forget a prepared reply once it has been delivered."""
         with self._lock:
-            self._replies.pop(key, None)
+            self._replies.pop((key, target), None)
 
     def _purge(self, now: float) -> None:
         """Drop expired keys and replies from the oldest end of each map."""

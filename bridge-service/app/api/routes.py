@@ -4,6 +4,7 @@ import logging
 
 from flask import Blueprint, current_app, jsonify, request
 
+from app.channels.base import InboundMessage
 from app.config import Config
 from app.core import async_runner
 from app.core.messages import user_message_for
@@ -77,28 +78,30 @@ def release_delivery(key: str | None) -> None:
     current_app.extensions['idempotency'].release(key)
 
 
-def reply_for_delivery(key: str | None, user_text: str, session_id: str) -> str:
+def reply_for_delivery(key: str | None, message: InboundMessage) -> str:
     """Return the reply for a delivery, running the orchestrator at most once per completed turn.
 
     When an earlier attempt prepared a reply but could not send it, that reply is returned
-    as is, so a platform retry does not repeat a tool call from the first run.
+    as is, so a platform retry does not repeat a tool call from the first run. It is only
+    returned for the destination it was prepared for: DingTalk callbacks carry their own reply
+    webhook, so a matching message ID alone must not release another conversation's reply.
     """
     if not key:
-        return get_ai_response(user_text, session_id=session_id)
+        return get_ai_response(message.text, session_id=message.session_id)
     store = current_app.extensions['idempotency']
-    reply = store.saved_reply(key)
+    reply = store.saved_reply(key, message.reply_target)
     if reply is not None:
         logger.info("Resending the reply prepared by an earlier attempt key=%s", key)
         return reply
-    reply = get_ai_response(user_text, session_id=session_id)
-    store.save_reply(key, reply)
+    reply = get_ai_response(message.text, session_id=message.session_id)
+    store.save_reply(key, message.reply_target, reply)
     return reply
 
 
-def reply_delivered(key: str | None) -> None:
+def reply_delivered(key: str | None, message: InboundMessage) -> None:
     """Forget the prepared reply once the platform has accepted it."""
     if key:
-        current_app.extensions['idempotency'].drop_reply(key)
+        current_app.extensions['idempotency'].drop_reply(key, message.reply_target)
 
 
 def is_duplicate_delivery(key: str | None) -> bool:
@@ -158,9 +161,7 @@ def lineworks_callback():
             return 'OK', 200
 
         try:
-            ai_response_text = reply_for_delivery(
-                delivery_key, message.text, session_id=message.session_id
-            )
+            ai_response_text = reply_for_delivery(delivery_key, message)
 
             reply_content = {
                 "content": {
@@ -170,7 +171,7 @@ def lineworks_callback():
             }
 
             lw_client.send_message(message.reply_target, reply_content)
-            reply_delivered(delivery_key)
+            reply_delivered(delivery_key, message)
             current_app.logger.info(f"Sent reply to user {message.sender_id}")
         except TimeoutError:
             release_delivery(delivery_key)
@@ -229,11 +230,9 @@ def dingtalk_callback():
             return 'OK', 200
 
         try:
-            ai_response_text = reply_for_delivery(
-                delivery_key, message.text, session_id=message.session_id
-            )
+            ai_response_text = reply_for_delivery(delivery_key, message)
             dingtalk_client.send_text(message.reply_target, ai_response_text)
-            reply_delivered(delivery_key)
+            reply_delivered(delivery_key, message)
             current_app.logger.info(f"Sent DingTalk reply to user {message.sender_id}")
         except TimeoutError:
             release_delivery(delivery_key)
@@ -312,15 +311,13 @@ def feishu_callback():
                 return jsonify({"code": 0, "msg": "ok"}), 200
 
             try:
-                ai_reply = reply_for_delivery(
-                    delivery_key, message.text, session_id=message.session_id
-                )
+                ai_reply = reply_for_delivery(delivery_key, message)
                 send_result = feishu_client.send_text_to_chat(message.reply_target, ai_reply)
                 if isinstance(send_result, dict) and send_result.get("code") != 0:
                     logger.error("Feishu send returned error payload: %s", send_result)
                     release_delivery(delivery_key)
                     return jsonify({"error": "Feishu send failed"}), 502
-                reply_delivered(delivery_key)
+                reply_delivered(delivery_key, message)
             except TimeoutError:
                 release_delivery(delivery_key)
                 feishu_client.send_text_to_chat(
@@ -328,7 +325,7 @@ def feishu_callback():
                 )
             except Exception as e:
                 release_delivery(delivery_key)
-                reply_delivered(delivery_key)  # answered with 200 below, so no retry will ask for it
+                reply_delivered(delivery_key, message)  # answered with 200 below, so no retry will ask for it
                 logger.error("Feishu error while processing message: %s", e)
                 try:
                     feishu_client.send_text_to_chat(
