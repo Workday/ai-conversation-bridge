@@ -43,6 +43,8 @@ class IdempotencyStore:
         """Keep a prepared reply so a retry can send it without a second orchestrator run.
 
         The reply is kept for one destination: the same key with another target never finds it.
+        The TTL limits how long it can be reused. Memory is freed on the next store call after
+        that, not by a timer, so an idle process can hold an undelivered reply for longer.
         """
         with self._lock:
             # Read inside the lock, so replies are stored in expiry order and _purge() can stop early.

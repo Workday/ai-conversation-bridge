@@ -324,8 +324,10 @@ def feishu_callback():
                     message.reply_target, user_message_for(FailureCode.TIMEOUT)
                 )
             except Exception as e:
+                # Answered with 200 below, so no retry will ask for the reply. Forget it while this attempt
+                # still holds the key, or it could erase the reply of a delivery admitted after the release.
+                reply_delivered(delivery_key, message)
                 release_delivery(delivery_key)
-                reply_delivered(delivery_key, message)  # answered with 200 below, so no retry will ask for it
                 logger.error("Feishu error while processing message: %s", e)
                 try:
                     feishu_client.send_text_to_chat(
