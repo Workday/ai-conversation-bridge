@@ -20,7 +20,9 @@ from app.channels.lineworks.adapter import LineWorksAdapter
 from app.config import Config
 from app.core import async_runner
 from app.core.idempotency import IdempotencyStore
+from app.core.messages import user_message_for
 from app.orchestration.base import OrchestrationResult
+from app.orchestration.errors import FailureCode
 from flask import Flask
 
 SECRET = "bot-secret"
@@ -28,13 +30,19 @@ TOKEN = "verification-token"
 
 
 class StubOrchestrator:
-    """Counts turns and gives each one a different reply."""
+    """Counts turns and gives each one a different reply, or the outcome it was told to have."""
 
-    def __init__(self):
+    def __init__(self, failure: FailureCode | None = None, raises: Exception | None = None):
         self.calls = 0
+        self.failure = failure
+        self.raises = raises
 
     async def invoke(self, request):
         self.calls += 1
+        if self.raises is not None:
+            raise self.raises
+        if self.failure is not None:
+            return OrchestrationResult(text=None, failure=self.failure)
         return OrchestrationResult(text=f"Reply from run {self.calls}.")
 
 
@@ -69,19 +77,17 @@ class StubSender:
         return self._send(text)
 
 
-def build(sender: StubSender) -> tuple[Flask, StubOrchestrator]:
+def build(
+    sender: StubSender, orchestrator: StubOrchestrator | None = None
+) -> tuple[Flask, StubOrchestrator]:
     """Create an app with the real routes, adapters and store around the stubs."""
-    orchestrator = StubOrchestrator()
+    orchestrator = orchestrator or StubOrchestrator()
     app = Flask(__name__)
-    lineworks = LineWorksAdapter(sender, Config.MAX_MESSAGE_LENGTH)
-    lineworks.verify_signature = lambda body, signature: hmac.compare_digest(
-        signature, base64.b64encode(hmac.new(SECRET.encode(), body, hashlib.sha256).digest()).decode()
-    )
     app.extensions.update({
         "lw_client": sender,
         "dingtalk_client": sender,
         "feishu_client": sender,
-        "lineworks_adapter": lineworks,
+        "lineworks_adapter": LineWorksAdapter(sender, Config.MAX_MESSAGE_LENGTH),
         "dingtalk_adapter": DingTalkAdapter(Config, Config.MAX_MESSAGE_LENGTH),
         "feishu_adapter": FeishuAdapter(TOKEN, Config.MAX_MESSAGE_LENGTH),
         "orchestrator": orchestrator,
@@ -155,6 +161,29 @@ def check_retry(name: str, post, failed_status: int, error_payload: bool = False
     assert not app.extensions["idempotency"]._replies, f"{name}: a delivered reply was kept"
 
 
+def check_timeouts(name: str, post, failed_status: int, error_payload: bool = False) -> None:
+    """A typed timeout is resent without another run. A raised outer timeout saves nothing, so a retry runs."""
+    timeout_text = user_message_for(FailureCode.TIMEOUT)
+
+    sender = StubSender(failures=1, error_payload=error_payload)
+    app, orchestrator = build(sender, StubOrchestrator(failure=FailureCode.TIMEOUT))
+    client = app.test_client()
+    assert post(client).status_code == failed_status, name
+    assert post(client).status_code == 200, name
+    assert orchestrator.calls == 1, f"{name}: the timed-out turn was run again"
+    assert sender.sent == [timeout_text], (name, sender.sent)
+
+    sender = StubSender(failures=0)
+    app, orchestrator = build(sender, StubOrchestrator(raises=TimeoutError("outer timeout")))
+    client = app.test_client()
+    assert post(client).status_code == 200, name
+    assert not app.extensions["idempotency"]._replies, f"{name}: a reply was saved for a turn with none"
+    orchestrator.raises = None
+    assert post(client).status_code == 200, name
+    assert orchestrator.calls == 2, name
+    assert sender.sent == [timeout_text, "Reply from run 2."], (name, sender.sent)
+
+
 def check_store() -> None:
     """Prepared replies survive release() and are bounded like the keys."""
     store = IdempotencyStore(ttl_seconds=60, max_entries=2)
@@ -178,9 +207,10 @@ def main() -> None:
     Config.FEISHU_VERIFICATION_TOKEN = TOKEN
     Config.DINGTALK_ALLOWED_USERS = "user-1"
     async_runner.start_background_loop()
-    check_retry("LINE WORKS", post_lineworks, 500)
-    check_retry("DingTalk", post_dingtalk, 500)
-    check_retry("Feishu", post_feishu, 502, error_payload=True)
+    for check in (check_retry, check_timeouts):
+        check("LINE WORKS", post_lineworks, 500)
+        check("DingTalk", post_dingtalk, 500)
+        check("Feishu", post_feishu, 502, error_payload=True)
     check_store()
     print("send retry checks passed")
 
