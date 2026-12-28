@@ -11,7 +11,7 @@ promise API or deploy-surface stability.
 
 ### Fixed
 
-- When the orchestrator has replied but the outbound send fails with a response that makes the platform retry (LINE WORKS and DingTalk send errors, a Feishu non-zero `code`), the retry now sends the reply that was already prepared, to the same destination only, instead of running the orchestrator, and any tool call in that turn, a second time ([#103](https://github.com/Workday/ai-conversation-bridge/issues/103)). Like the delivery keys, prepared replies are held in memory per process.
+- When the orchestrator has replied but the outbound send fails with a response that makes the platform retry (LINE WORKS and DingTalk send errors, a Feishu non-zero `code`), the retry now sends the reply that was already prepared, to the same destination only, instead of running the orchestrator, and any tool call in that turn, a second time ([#103](https://github.com/Workday/ai-conversation-bridge/issues/103)). A turn that failed without completing (rate limit, upstream error, unavailable) is not kept, so its retry still runs the turn. Like the delivery keys, prepared replies are held in memory per process.
 
 ## [0.2.0] — 2026-08-28
 

@@ -35,8 +35,13 @@ def orchestration_message(user_text: str) -> str:
     return user_text
 
 
-def get_ai_response(user_text: str, session_id: str) -> str:
-    """Invoke the configured orchestrator and validate the response."""
+def run_turn(user_text: str, session_id: str) -> tuple[str, bool]:
+    """Invoke the configured orchestrator and return the reply and whether a retry must reuse it.
+
+    A completed turn or a typed timeout may already have run a tool, so its reply is reused.
+    Any other failure (rate limit, upstream error, unavailable) finished nothing, so a retry
+    should run the turn again instead of resending the error text.
+    """
     orchestrator = current_app.extensions['orchestrator']
     timeout = float(current_app.extensions.get('orchestrator_timeout', Config.FLOWISE_TIMEOUT))
     try:
@@ -58,12 +63,18 @@ def get_ai_response(user_text: str, session_id: str) -> str:
             result.failure.value,
             result.detail,
         )
-        return user_message_for(result.failure)
+        return user_message_for(result.failure), result.failure is FailureCode.TIMEOUT
 
-    return ResponseValidator.validate(
+    reply = ResponseValidator.validate(
         str(result.text) if result.text else "",
         user_message=user_text,
     )
+    return reply, True
+
+
+def get_ai_response(user_text: str, session_id: str) -> str:
+    """Invoke the configured orchestrator and validate the response."""
+    return run_turn(user_text, session_id)[0]
 
 
 def message_too_long_response() -> str:
@@ -93,8 +104,9 @@ def reply_for_delivery(key: str | None, message: InboundMessage) -> str:
     if reply is not None:
         logger.info("Resending the reply prepared by an earlier attempt key=%s", key)
         return reply
-    reply = get_ai_response(message.text, session_id=message.session_id)
-    store.save_reply(key, message.reply_target, reply)
+    reply, reuse_on_retry = run_turn(message.text, session_id=message.session_id)
+    if reuse_on_retry:
+        store.save_reply(key, message.reply_target, reply)
     return reply
 
 

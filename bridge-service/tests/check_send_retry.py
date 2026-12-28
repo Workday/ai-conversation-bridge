@@ -187,6 +187,19 @@ def check_timeouts(name: str, post, failed_status: int, error_payload: bool = Fa
     assert sender.sent == [timeout_text, "Reply from run 2."], (name, sender.sent)
 
 
+def check_failed_turn(name: str, post, failed_status: int, error_payload: bool = False) -> None:
+    """A turn that failed without completing is not kept: the retry runs it again and answers."""
+    sender = StubSender(failures=1, error_payload=error_payload)
+    app, orchestrator = build(sender, StubOrchestrator(failure=FailureCode.RATE_LIMITED))
+    client = app.test_client()
+    assert post(client).status_code == failed_status, name
+    assert not app.extensions["idempotency"]._replies, f"{name}: an error text was kept for the retry"
+    orchestrator.failure = None
+    assert post(client).status_code == 200, name
+    assert orchestrator.calls == 2, f"{name}: the failed turn was not run again"
+    assert sender.sent == ["Reply from run 2."], (name, sender.sent)
+
+
 def check_other_destination() -> None:
     """The same message ID with another reply webhook never receives the prepared reply."""
     sender = StubSender(failures=1)
@@ -224,7 +237,7 @@ def main() -> None:
     Config.FEISHU_VERIFICATION_TOKEN = TOKEN
     Config.DINGTALK_ALLOWED_USERS = "user-1"
     async_runner.start_background_loop()
-    for check in (check_retry, check_timeouts):
+    for check in (check_retry, check_timeouts, check_failed_turn):
         check("LINE WORKS", post_lineworks, 500)
         check("DingTalk", post_dingtalk, 500)
         check("Feishu", post_feishu, 502, error_payload=True)
